@@ -113,6 +113,13 @@ poetry run python market_pipeline.py \
   --from-date 2026-01-01 \
   --to-date   2026-01-31
 
+# Only database symbols from selected asset classes
+poetry run python market_pipeline.py \
+  --sqlite-db /path/to/portfolio_management.sqlite3 \
+  --asset-classes CRYPTO \
+  --from-date 2026-01-01 \
+  --to-date   2026-01-31
+
 # Camel-case aliases are accepted
 poetry run python market_pipeline.py \
   --fromDate 2026-01-01 \
@@ -122,7 +129,8 @@ poetry run python market_pipeline.py \
 When `--sqlite-db` is provided, the pipeline reads every non-`CASH` ticker from
 the `securities` table (ordered by ticker) instead of `reference_tickers.csv`.
 Passing `--symbols` alongside `--sqlite-db` overrides the database and uses the
-explicit list instead.
+explicit list instead. Passing `--asset-class` or `--asset-classes` filters
+database symbols to only those classes.
 
 ### Symbol overrides
 
@@ -141,8 +149,9 @@ poetry run python market_pipeline.py \
   --to-date    2026-01-31
 ```
 
-An override affects only its own category; unoverridden categories still read
-from the reference file.
+When any explicit selector is provided (`--symbols`, `--fx-symbols`, or
+`--asset-classes`), only the selected category is loaded unless another
+category is also explicitly supplied.
 
 ### Delta output
 
@@ -185,14 +194,25 @@ poetry run python sqlite_market_pipeline.py \
   --fx-symbols EURUSD=X GBPUSD=X \
   --from-date  2026-01-01 \
   --to-date    2026-01-31
+
+# Only market securities from selected asset classes
+poetry run python sqlite_market_pipeline.py \
+  --sqlite-db /path/to/portfolio_management.sqlite3 \
+  --asset-class EQUITY BOND \
+  --from-date  2026-01-01 \
+  --to-date    2026-01-31
 ```
 
 ### What it does
 
-- Reads market symbols and their IDs from the `securities` table
+- Reads market symbols and their IDs from the `securities` table, unless
+  `--fx-symbols` alone is supplied
 - Ignores rows whose `asset_class` is `CASH` (case-insensitive)
-- Reads FX symbols from `reference_currencies.csv` unless `--fx-symbols` is
-  supplied
+- Supports `--symbols` for an explicit market/security symbol list
+- Supports `--asset-class` / `--asset-classes` to filter market/security data
+  by one or more database asset classes
+- Reads FX symbols from `reference_currencies.csv` by default, or uses only
+  `--fx-symbols` when supplied
 - Merges candles into Delta tables (same as `market_pipeline.py`)
 - Upserts market candles into `price_history` on `(security_id, date)`
 - Upserts FX candles into `fx_rate_history` on

@@ -36,6 +36,21 @@ class Security:
     ticker: str
 
 
+def parse_asset_class_list(values: list[str]) -> list[str]:
+    """Normalize asset classes for case-insensitive SQLite filtering."""
+    asset_classes: list[str] = []
+    seen: set[str] = set()
+
+    for value in values:
+        for item in value.split(","):
+            asset_class = item.strip().upper()
+            if asset_class and asset_class not in seen:
+                asset_classes.append(asset_class)
+                seen.add(asset_class)
+
+    return asset_classes
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -66,6 +81,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Last date to extract, inclusive (YYYY-MM-DD).",
     )
     parser.add_argument(
+        "--symbols",
+        nargs="+",
+        metavar="SYMBOL",
+        help=(
+            "Market/security symbols to extract instead of every eligible "
+            "database security. Accepts space- or comma-separated values."
+        ),
+    )
+    parser.add_argument(
         "--fx-symbols",
         "--fxSymbols",
         dest="fx_symbols",
@@ -76,15 +100,39 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "Accepts space- or comma-separated values."
         ),
     )
+    parser.add_argument(
+        "--asset-class",
+        "--asset-classes",
+        dest="asset_classes",
+        nargs="+",
+        metavar="ASSET_CLASS",
+        help=(
+            "Only extract market/security data for these database asset "
+            "classes, for example EQUITY, BOND, ETF, or CRYPTO. Accepts "
+            "space- or comma-separated values."
+        ),
+    )
 
     args = parser.parse_args(argv)
     args.sqlite_db = args.sqlite_db.expanduser()
+    args.symbols = parse_symbol_list(args.symbols) if args.symbols else None
     args.fx_symbols = (
         parse_symbol_list(args.fx_symbols) if args.fx_symbols else None
     )
+    args.asset_classes = (
+        parse_asset_class_list(args.asset_classes)
+        if args.asset_classes
+        else None
+    )
 
+    if args.symbols == []:
+        parser.error("--symbols must contain at least one non-empty symbol.")
     if args.fx_symbols == []:
         parser.error("--fx-symbols must contain at least one non-empty symbol.")
+    if args.asset_classes == []:
+        parser.error(
+            "--asset-class must contain at least one non-empty asset class."
+        )
     if (args.from_date is None) != (args.to_date is None):
         parser.error("--from-date and --to-date must be provided together.")
     if (
@@ -154,18 +202,61 @@ def validate_database_schema(connection: sqlite3.Connection) -> None:
             )
 
 
-def load_securities(connection: sqlite3.Connection) -> list[Security]:
-    """Load unique non-cash securities in deterministic ticker order."""
-    rows = connection.execute(
-        """
+def load_securities(
+    connection: sqlite3.Connection,
+    asset_classes: Sequence[str] | None = None,
+    symbols: Sequence[str] | None = None,
+) -> list[Security]:
+    """Load unique non-cash securities, optionally narrowed by class/symbol."""
+    query = """
         SELECT id, TRIM(ticker)
         FROM securities
         WHERE UPPER(TRIM(asset_class)) <> 'CASH'
           AND TRIM(ticker) <> ''
-        ORDER BY ticker
-        """
-    ).fetchall()
-    return [Security(id=int(row[0]), ticker=str(row[1])) for row in rows]
+    """
+    params: list[str] = []
+
+    if asset_classes:
+        placeholders = ", ".join("?" for _ in asset_classes)
+        query += f" AND UPPER(TRIM(asset_class)) IN ({placeholders})"
+        params.extend(asset_classes)
+
+    if symbols:
+        normalized_symbols = [symbol.upper() for symbol in symbols]
+        placeholders = ", ".join("?" for _ in normalized_symbols)
+        query += f" AND UPPER(TRIM(ticker)) IN ({placeholders})"
+        params.extend(normalized_symbols)
+
+    query += " ORDER BY ticker"
+    rows = connection.execute(query, params).fetchall()
+    securities = [Security(id=int(row[0]), ticker=str(row[1])) for row in rows]
+
+    if not symbols:
+        return securities
+
+    order = {symbol.upper(): index for index, symbol in enumerate(symbols)}
+    found_symbols = {security.ticker.upper() for security in securities}
+    missing_symbols = [
+        symbol for symbol in symbols if symbol.upper() not in found_symbols
+    ]
+    if missing_symbols:
+        LOGGER.warning(
+            "Market symbols not found in database securities table and skipped: %s",
+            ", ".join(missing_symbols),
+        )
+
+    return sorted(
+        securities,
+        key=lambda security: order.get(security.ticker.upper(), len(order)),
+    )
+
+
+def should_load_default_market_symbols(args: argparse.Namespace) -> bool:
+    return (
+        args.symbols is None
+        and args.asset_classes is None
+        and args.fx_symbols is None
+    )
 
 
 def parse_fx_symbol(symbol: str) -> tuple[str, str] | None:
@@ -407,10 +498,30 @@ def run(argv: Sequence[str] | None = None) -> int:
         connection = connect_database(args.sqlite_db)
         with connection:
             validate_database_schema(connection)
-            securities = load_securities(connection)
-        fx_symbols = args.fx_symbols or load_reference_symbols(
-            "reference_currencies.csv", reference_data_dir
-        )
+            if args.symbols is not None:
+                securities = load_securities(
+                    connection,
+                    asset_classes=args.asset_classes,
+                    symbols=args.symbols,
+                )
+            elif args.asset_classes is not None:
+                securities = load_securities(
+                    connection,
+                    asset_classes=args.asset_classes,
+                )
+            elif should_load_default_market_symbols(args):
+                securities = load_securities(connection)
+            else:
+                securities = []
+
+        if args.fx_symbols is not None:
+            fx_symbols = args.fx_symbols
+        elif should_load_default_market_symbols(args):
+            fx_symbols = load_reference_symbols(
+                "reference_currencies.csv", reference_data_dir
+            )
+        else:
+            fx_symbols = []
     except (ValueError, FileNotFoundError, sqlite3.Error) as exc:
         LOGGER.error("Configuration/database loading error: %s", exc)
         if connection is not None:
@@ -493,7 +604,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         connection.close()
 
     if not securities and not fx_symbols:
-        LOGGER.warning("No non-cash securities or FX symbols found.")
+        LOGGER.warning("No market securities or FX symbols selected.")
 
     return 0
 
