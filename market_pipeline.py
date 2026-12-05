@@ -4,6 +4,7 @@ import argparse
 import logging
 import os
 import sqlite3
+import sys
 from collections.abc import Sequence
 from datetime import date, timedelta
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 import dlt
 import pandas as pd
 import yfinance as yf
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 
 logging.basicConfig(
@@ -163,9 +164,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _load_runtime_dotenv() -> Path | None:
+    """Load .env from CWD, executable dir, or parent directories when frozen."""
+    if getattr(sys, "frozen", False):
+        candidates = (
+            Path.cwd() / ".env",
+            Path(sys.executable).resolve().parent / ".env",
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                load_dotenv(dotenv_path=resolved)
+                return resolved
+        found = find_dotenv(usecwd=True)
+        if found:
+            resolved = Path(found).resolve()
+            load_dotenv(dotenv_path=resolved)
+            return resolved
+    load_dotenv()
+    return None
+
+
 def load_config() -> tuple[Path, Path]:
     """Load mandatory environment variables and convert them to paths."""
-    load_dotenv()
+    preset_ref = bool(os.getenv("REFERENCE_DATA_DIR", "").strip())
+    preset_delta = bool(os.getenv("TARGET_DELTA_DIR", "").strip())
+    dotenv_path = _load_runtime_dotenv()
 
     reference_data_dir_raw = os.getenv("REFERENCE_DATA_DIR")
     target_delta_dir_raw = os.getenv("TARGET_DELTA_DIR")
@@ -185,8 +209,14 @@ def load_config() -> tuple[Path, Path]:
             + ". Define them in your .env file."
         )
 
-    reference_data_dir = Path(reference_data_dir_raw).expanduser()
-    target_delta_dir = Path(target_delta_dir_raw).expanduser()
+    def _resolve_dir(raw: str, was_preset: bool) -> Path:
+        path = Path(raw).expanduser()
+        if not was_preset and not path.is_absolute() and dotenv_path is not None:
+            return (dotenv_path.parent / path).resolve()
+        return path
+
+    reference_data_dir = _resolve_dir(reference_data_dir_raw, preset_ref)
+    target_delta_dir = _resolve_dir(target_delta_dir_raw, preset_delta)
 
     return reference_data_dir, target_delta_dir
 
