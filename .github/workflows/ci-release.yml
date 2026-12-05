@@ -1,0 +1,179 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        run: |
+          python -m pip install --upgrade pip "poetry>=2.0,<3.0"
+          poetry config virtualenvs.in-project true
+      - run: poetry check --lock
+      - run: poetry install --no-interaction
+      - run: poetry run python -m compileall -q market_pipeline.py morningstar_etf_pipeline.py security_reference_pipeline.py sqlite_market_pipeline.py test_security_reference_pipeline.py scripts
+      - run: poetry run pytest -q
+
+  build:
+    name: Build (${{ matrix.platform }})
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+          - os: windows-2022
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        run: |
+          python -m pip install --upgrade pip "poetry>=2.0,<3.0"
+          poetry config virtualenvs.in-project true
+      - run: poetry install --no-interaction
+      - name: Install PyInstaller
+        run: poetry run pip install -r packaging/requirements-build.txt
+      - name: Check release tag matches package version
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          poetry run python -c 'import os, tomllib; v = tomllib.load(open("pyproject.toml", "rb"))["tool"]["poetry"]["version"]; tag = os.environ["RELEASE_TAG"]; assert tag == "v" + v, f"Release tag {tag!r} must match package version v{v}"'
+      - name: Build bundle
+        run: poetry run python scripts/build_release.py build
+      - name: Build and verify macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          poetry run python scripts/build_release.py verify
+          mkdir -p release
+          hdiutil create -volname market-data-delta-pipeline -srcfolder dist/market-data-delta-pipeline -format UDZO release/market-data-delta-pipeline-macOS-arm64.dmg
+          hdiutil verify release/market-data-delta-pipeline-macOS-arm64.dmg
+          mkdir -p "$RUNNER_TEMP/mddp-dmg"
+          hdiutil attach release/market-data-delta-pipeline-macOS-arm64.dmg -mountpoint "$RUNNER_TEMP/mddp-dmg" -nobrowse
+          detach_dmg() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if hdiutil detach "$RUNNER_TEMP/mddp-dmg"; then
+                return 0
+              fi
+              echo "Disk image still busy; retrying cleanup in ${attempt}s" >&2
+              sleep "$attempt"
+            done
+            echo "Normal unmount failed; forcing detach of the CI smoke-test image" >&2
+            hdiutil detach -force "$RUNNER_TEMP/mddp-dmg"
+          }
+          trap detach_dmg EXIT
+          poetry run python scripts/build_release.py verify --target-dir "$RUNNER_TEMP/mddp-dmg"
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $version = poetry run python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['tool']['poetry']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install and verify Windows application
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/verification-logs | Out-Null
+          $target = Join-Path $env:RUNNER_TEMP "MarketDataDeltaPipelineInstallerSmoke"
+          $log = Join-Path $env:GITHUB_WORKSPACE "build/verification-logs/install.log"
+          Write-Host "Installing to $target (maximum 180 seconds)"
+          $installer = Start-Process -FilePath (Resolve-Path "release/market-data-delta-pipeline-Windows-x64-Setup.exe") -ArgumentList "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$log`"", "/DIR=`"$target`"" -PassThru
+          try {
+            if (-not $installer.WaitForExit(180000)) {
+              taskkill /PID $installer.Id /T /F
+              throw "Windows installation timed out after 180 seconds"
+            }
+            if ($installer.ExitCode -ne 0) { throw "Installer failed: $($installer.ExitCode)" }
+            if (-not (Test-Path (Join-Path $target "market_pipeline.exe"))) { throw "Installed executable is missing" }
+            Write-Host "Windows installation completed"
+          } finally {
+            if (Test-Path $log) { Get-Content $log }
+          }
+          poetry run python scripts/build_release.py verify --target-dir "$target"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows verification logs
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-verification-logs
+          path: build/verification-logs/
+          if-no-files-found: warn
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'release'
+    needs: [checks, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Generate checksums and attach release assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          sha256sum market-data-delta-pipeline-macOS-arm64.dmg market-data-delta-pipeline-Windows-x64-Setup.exe > SHA256SUMS.txt
+          gh release upload --clobber "$RELEASE_TAG" market-data-delta-pipeline-macOS-arm64.dmg market-data-delta-pipeline-Windows-x64-Setup.exe SHA256SUMS.txt
+
+  notify:
+    if: always()
+    needs: [checks, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Notify Discord of pipeline result
+        env:
+          DISCORD_CICD_WEBHOOK_URL: ${{ secrets.DISCORD_CICD_WEBHOOK_URL }}
+          JOB_CHECKS_RESULT: ${{ needs.checks.result }}
+          JOB_BUILD_RESULT: ${{ needs.build.result }}
+          JOB_PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: python3 .github/scripts/notify_discord.py pipeline

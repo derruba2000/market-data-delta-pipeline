@@ -415,3 +415,64 @@ such as `EURUSD=X` for forex.
 
 Ensure `--csv-dir` points to a directory that contains at least one `*.csv`
 file exported from Morningstar.
+
+---
+
+## Building Windows (Win64) Executables
+
+A `Makefile` and PyInstaller specification (`packaging/market_data_delta_pipeline.spec`)
+are included to compile all four pipeline scripts into native Win64 PE32+ executables:
+
+- `market_pipeline.exe`
+- `sqlite_market_pipeline.exe`
+- `security_reference_pipeline.exe`
+- `morningstar_etf_pipeline.exe`
+
+```powershell
+# 1. Install PyInstaller into .venv
+make install-tools
+
+# 2. Build shared-runtime Win64 binaries in dist/market-data-delta-pipeline/
+make
+
+# 3. Verify Win64 PE32+ headers and run CLI smoke tests
+make verify
+# Or verify PE32+ headers and bundle contents without executing binaries:
+make verify-static
+
+# Optional: build standalone single-file executables in dist/
+make build-onefile
+
+# 4. Authenticode-sign the .exe and unsigned _internal .pyd/.dll binaries
+make sign-dry-run
+make sign
+make verify-signatures
+# Or build + sign together:
+make release
+```
+
+### Code Signing (`signtool.exe`)
+
+`make sign` uses Windows SDK `signtool.exe` (install via `winget install --id Microsoft.WindowsSDK.10.0.26100`
+or Visual Studio Installer → Windows 11 SDK, or set `SIGNTOOL_PATH`) and signs
+all `.exe` binaries plus any currently unsigned `.pyd`/`.dll` files inside `_internal/`
+(such as `arro3\core\_core.pyd`). Configure one of:
+
+1. **Microsoft Trusted Signing (Azure Artifact Signing)**:
+   Copy `packaging/trusted-signing-metadata.example.json`, fill in your account/profile,
+   and set `TRUSTED_SIGNING_METADATA` (and `TRUSTED_SIGNING_DLIB` pointing to `Azure.CodeSigning.Dlib.dll`).
+2. **PFX Certificate**:
+   Set `SIGN_PFX_PATH` and (optionally) `SIGN_PFX_PASSWORD`.
+3. **Windows Certificate Store / USB Token**:
+   Set `SIGN_CERT_SHA1` (thumbprint) or `SIGN_CERT_SUBJECT`.
+
+Optional override: `SIGN_TIMESTAMP_URL` (defaults to Microsoft ACS for Trusted Signing
+or DigiCert for PFX/Store).
+
+When running the compiled executables, place `.env` in the working directory or
+alongside the `.exe` files (or let the executable discover `.env` in a parent
+project directory; relative `REFERENCE_DATA_DIR` / `TARGET_DELTA_DIR` values are
+resolved relative to `.env`). On Windows hosts enforcing Smart App Control / WDAC,
+locally compiled unsigned `.exe` binaries (and unsigned native extensions such
+as `arro3`) may be blocked with `WinError 4551` until code-signed with a publicly
+trusted certificate or permitted by host policy.
